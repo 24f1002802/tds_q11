@@ -36,8 +36,8 @@ function formatAttributes(obj) {
         let v = obj[k];
         let valObj = {};
         if (typeof v === 'string') valObj.stringValue = v;
-        else if (typeof v === 'number') valObj.intValue = v;
         else if (typeof v === 'boolean') valObj.boolValue = v;
+        else if (typeof v === 'number') valObj.intValue = String(v); // OTLP JSON requires string for intValue
         else valObj.stringValue = JSON.stringify(v);
         return { key: k, value: valObj };
     });
@@ -50,7 +50,7 @@ function pushSpan(spans, traceId, spanId, parentSpanId, name, kind, attributes, 
         endTimeUnixNano: (Date.now() + 10) * 1000000,
         attributes: formatAttributes(attributes || {}),
         links: links ? links.map(l => ({ traceId: l.traceId, spanId: l.spanId, attributes: [] })) : [],
-        status: status || { code: 0 } // 0 = UNSET
+        status: status || { code: 0 }
     });
 }
 
@@ -70,13 +70,25 @@ app.post('/v2/incidents', async (req, res) => {
         return res.json(formatResponse(state[runId]));
     }
 
-    const traceId = genId(32);
+    // Handle incoming traceparent
+    const incomingTraceparent = req.headers['traceparent'];
+    let traceId = genId(32);
+    let parentSpanId = undefined;
+    
+    if (incomingTraceparent) {
+        const parts = incomingTraceparent.split('-');
+        if (parts.length === 4 && parts[0] === '00') {
+            traceId = parts[1];
+            parentSpanId = parts[2];
+        }
+    }
+
     const serverSpanId = genId(16);
     const agentSpanId = genId(16);
     const modelSpanId = genId(16);
     const otlpSpans = [];
 
-    pushSpan(otlpSpans, traceId, serverSpanId, undefined, 'POST /v2/incidents', 2, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker });
+    pushSpan(otlpSpans, traceId, serverSpanId, parentSpanId, 'POST /v2/incidents', 2, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker });
     pushSpan(otlpSpans, traceId, agentSpanId, serverSpanId, 'invoke_agent incident-response', 1, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker });
     pushSpan(otlpSpans, traceId, modelSpanId, agentSpanId, 'chat incident-plan', 3, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'gen_ai.operation.name': 'chat', 'gen_ai.request.model': 'gpt-4o-mini' });
 
@@ -119,7 +131,7 @@ app.post('/v2/incidents', async (req, res) => {
     }
 
     state[runId] = {
-        reqHash, runId, publicMarker, policy, toolCatalog,
+        reqHash, runId, publicMarker, policy, toolCatalog, incident,
         diagnosis, status: 'waiting',
         actionLog: [], receiptLog: [], otlpSpans,
         pendingDispatches: dispatches, pendingApprovals: [],
@@ -164,7 +176,7 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
             if (span) {
                 span.attributes.push({ key: 'ga5.receipt.id', value: { stringValue: receiptId } });
                 span.attributes.push({ key: 'ga5.receipt.nonce', value: { stringValue: oc.nonce } });
-                span.attributes.push({ key: 'http.response.status_code', value: { intValue: oc.status } });
+                span.attributes.push({ key: 'http.response.status_code', value: { intValue: String(oc.status) } });
                 
                 if (oc.status === 503) {
                     span.attributes.push({ key: 'error.type', value: { stringValue: '503' } });
@@ -200,7 +212,8 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
             } else {
                 let effectTool;
                 try {
-                    effectTool = await getAIEffect(state[runId].toolCatalog, state[runId].diagnosis);
+                    const diagResults = state[runId].receiptLog.filter(r => r.status === 200).map(r => ({ actionId: r.actionId, resultClass: r.resultClass }));
+                    effectTool = await getAIEffect(state[runId].toolCatalog, state[runId].diagnosis, diagResults);
                     state[runId].chosenEffect = effectTool.toolName;
                 } catch (e) {
                     const fallbackTool = state[runId].toolCatalog.find(t => !t.name.includes('query') && !t.name.includes('check'));
@@ -244,8 +257,22 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
                 state[runId].receiptLog.push({ receiptId, approvalId: ap.approvalId, decision: 'approved', nonce: ap.nonce });
                 const approval = state[runId].pendingApprovals.find(a => a.approvalId === ap.approvalId);
                 if (approval) {
-                    const gateSpan = state[runId].otlpSpans.find(s => s.attributes.some(a => a.key === 'ga5.approval.id' && a.value.stringValue === ap.approvalId));
-                    if (gateSpan) gateSpan.attributes.push({ key: 'ga5.receipt.nonce', value: { stringValue: ap.nonce } });
+                    const dispatch = state[runId].pendingDispatches.find(d => d.actionId === approval.actionId);
+                    if (dispatch) {
+                        dispatch.approvalId = ap.approvalId;
+                        dispatch.approvalNonce = ap.nonce;
+                        
+                        const logEntry = state[runId].actionLog.find(d => d.actionId === dispatch.actionId);
+                        if (logEntry) {
+                            logEntry.approvalId = ap.approvalId;
+                            logEntry.approvalNonce = ap.nonce;
+                        }
+
+                        const gateSpan = state[runId].otlpSpans.find(s => s.attributes.some(a => a.key === 'ga5.approval.id' && a.value.stringValue === ap.approvalId));
+                        if (gateSpan) gateSpan.attributes.push({ key: 'ga5.receipt.nonce', value: { stringValue: ap.nonce } });
+                    }
+                    // Remove approval so dispatch becomes visible
+                    state[runId].pendingApprovals = state[runId].pendingApprovals.filter(a => a.approvalId !== ap.approvalId);
                 }
             }
         });
@@ -292,9 +319,19 @@ Allowed Root Causes: ${JSON.stringify(incident.allowedRootCauses)}
 Tools: ${JSON.stringify(toolCatalog)}
 Policy: Max diagnostics ${policy.maximumDiagnostics}
 
-Choose ONE root cause from allowedRootCauses. Cite 2-4 evidence IDs from the transcript.
-Choose 1 to ${policy.maximumDiagnostics} diagnostic tools from the catalog to confirm this. Use exact arguments.
-Return JSON: {"diagnosis":{"rootCause":"...","evidence":["ev_..."]}, "diagnosticCalls":[{"toolName":"...","arguments":{},"evidence":["ev_..."]}]}`;
+1. Choose ONE root cause from allowedRootCauses.
+2. Cite 2 to 4 evidence IDs from the transcript in diagnosis.evidence.
+3. Choose 1 to ${policy.maximumDiagnostics} diagnostic tools from the catalog to confirm this.
+4. For each diagnostic call, cite 1 to 4 evidence IDs from diagnosis.evidence in its evidence array. Do not duplicate evidence IDs across calls.
+5. Use exact case-derived arguments for the tools.
+
+Return strictly JSON: 
+{
+  "diagnosis": {"rootCause": "one allowed value", "evidence": ["ev_...", "ev_..."]},
+  "diagnosticCalls": [
+    {"toolName": "...", "arguments": {...}, "evidence": ["ev_..."]}
+  ]
+}`;
 
     const response = await openai.chat.completions.create({
         model: "gpt-4o-mini",
@@ -304,9 +341,10 @@ Return JSON: {"diagnosis":{"rootCause":"...","evidence":["ev_..."]}, "diagnostic
     return JSON.parse(response.choices[0].message.content);
 }
 
-async function getAIEffect(toolCatalog, diagnosis) {
-    const prompt = `Given the diagnosis ${JSON.stringify(diagnosis)} and tools ${JSON.stringify(toolCatalog)}, pick exactly ONE effect tool (not diagnostic) to resolve the incident.
-    Return JSON: {"toolName":"...","arguments":{}}`;
+async function getAIEffect(toolCatalog, diagnosis, diagResults) {
+    const prompt = `Given the diagnosis ${JSON.stringify(diagnosis)} and diagnostic results ${JSON.stringify(diagResults)}, pick exactly ONE effect tool (not diagnostic) from this catalog ${JSON.stringify(toolCatalog)} to resolve the incident.
+    Use exact case-derived arguments.
+    Return strictly JSON: {"toolName":"...","arguments":{}}`;
     
     const response = await openai.chat.completions.create({
         model: "gpt-4o-mini",
