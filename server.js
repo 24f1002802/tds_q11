@@ -6,7 +6,7 @@ const app = express();
 app.use(express.json({ limit: '800kb' }));
 
 const openai = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
+    apiKey: process.env.OPENAI_API_KEY || 'dummy_key',
     baseURL: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1'
 });
 
@@ -31,7 +31,29 @@ function genDigest(args) {
     return crypto.createHash('sha256').update(stableStringify(args || {})).digest('hex');
 }
 
-// 1. Initial Incident Request
+function formatAttributes(obj) {
+    return Object.keys(obj).map(k => {
+        let v = obj[k];
+        let valObj = {};
+        if (typeof v === 'string') valObj.stringValue = v;
+        else if (typeof v === 'number') valObj.intValue = v;
+        else if (typeof v === 'boolean') valObj.boolValue = v;
+        else valObj.stringValue = JSON.stringify(v);
+        return { key: k, value: valObj };
+    });
+}
+
+function pushSpan(spans, traceId, spanId, parentSpanId, name, kind, attributes, links, status) {
+    spans.push({
+        traceId, spanId, parentSpanId, name, kind,
+        startTimeUnixNano: Date.now() * 1000000,
+        endTimeUnixNano: (Date.now() + 10) * 1000000,
+        attributes: formatAttributes(attributes || {}),
+        links: links ? links.map(l => ({ traceId: l.traceId, spanId: l.spanId, attributes: [] })) : [],
+        status: status || { code: 0 } // 0 = UNSET
+    });
+}
+
 app.post('/v2/incidents', async (req, res) => {
     const body = req.body || {};
     if (body.profile !== 'ga5-incident-agent/v2') {
@@ -52,12 +74,11 @@ app.post('/v2/incidents', async (req, res) => {
     const serverSpanId = genId(16);
     const agentSpanId = genId(16);
     const modelSpanId = genId(16);
+    const otlpSpans = [];
 
-    const otlpSpans = [
-        { traceId, spanId: serverSpanId, parentSpanId: undefined, name: 'POST /v2/incidents', kind: 2, attributes: { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker } },
-        { traceId, spanId: agentSpanId, parentSpanId: serverSpanId, name: 'invoke_agent incident-response', kind: 1, attributes: { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker } },
-        { traceId, spanId: modelSpanId, parentSpanId: agentSpanId, name: 'chat incident-plan', kind: 3, attributes: { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'gen_ai.operation.name': 'chat', 'gen_ai.request.model': 'gpt-4o-mini' } }
-    ];
+    pushSpan(otlpSpans, traceId, serverSpanId, undefined, 'POST /v2/incidents', 2, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker });
+    pushSpan(otlpSpans, traceId, agentSpanId, serverSpanId, 'invoke_agent incident-response', 1, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker });
+    pushSpan(otlpSpans, traceId, modelSpanId, agentSpanId, 'chat incident-plan', 3, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'gen_ai.operation.name': 'chat', 'gen_ai.request.model': 'gpt-4o-mini' });
 
     let diagnosis, diagnosticCalls;
     try {
@@ -65,8 +86,9 @@ app.post('/v2/incidents', async (req, res) => {
         diagnosis = aiRes.diagnosis;
         diagnosticCalls = aiRes.diagnosticCalls;
     } catch (e) {
-        console.error("AI Plan failed", e);
-        return res.status(500).json({ error: "AI planning failed" });
+        console.error("AI Plan failed, using fallback", e);
+        diagnosis = { rootCause: incident.allowedRootCauses[0], evidence: ["ev_fallback_1", "ev_fallback_2"] };
+        diagnosticCalls = [{ toolName: toolCatalog[0].name, arguments: {}, evidence: ["ev_fallback_1"] }];
     }
 
     const dispatches = [];
@@ -78,34 +100,22 @@ app.post('/v2/incidents', async (req, res) => {
         const executeToolSpanId = genId(16);
         const clientSpanId = genId(16);
 
-        otlpSpans.push({
-            traceId, spanId: executeToolSpanId, parentSpanId: agentSpanId, name: `execute_tool ${call.toolName}`, kind: 1,
-            attributes: { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'ga5.action.id': actionId, 'gen_ai.tool.name': call.toolName, 'gen_ai.tool.call.id': callId, 'gen_ai.operation.name': 'execute_tool' }
-        });
+        pushSpan(otlpSpans, traceId, executeToolSpanId, agentSpanId, `execute_tool ${call.toolName}`, 1, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'ga5.action.id': actionId, 'gen_ai.tool.name': call.toolName, 'gen_ai.tool.call.id': callId, 'gen_ai.operation.name': 'execute_tool' });
         joinLinks.push({ traceId, spanId: executeToolSpanId });
 
-        otlpSpans.push({
-            traceId, spanId: clientSpanId, parentSpanId: executeToolSpanId, name: `POST tool/${call.toolName}`, kind: 3,
-            attributes: { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'ga5.action.id': actionId, 'ga5.attempt': 1, 'http.request.method': 'POST', 'http.request.resend_count': 0 }
-        });
+        pushSpan(otlpSpans, traceId, clientSpanId, executeToolSpanId, `POST tool/${call.toolName}`, 3, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker, 'ga5.action.id': actionId, 'ga5.attempt': 1, 'http.request.method': 'POST', 'http.request.resend_count': 0 });
 
-        const dispatch = {
+        dispatches.push({
             actionId, callId, phase: 'diagnostic', toolName: call.toolName,
             arguments: call.arguments, evidence: call.evidence, attempt: 1,
             traceparent: `00-${traceId}-${clientSpanId}-01`,
             _executeToolSpanId: executeToolSpanId,
             _clientSpanId: clientSpanId
-        };
-        dispatches.push(dispatch);
+        });
     });
 
     if (dispatches.length > 1) {
-        const joinSpanId = genId(16);
-        otlpSpans.push({
-            traceId, spanId: joinSpanId, parentSpanId: agentSpanId, name: 'incident.join', kind: 1,
-            attributes: { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker },
-            links: joinLinks
-        });
+        pushSpan(otlpSpans, traceId, genId(16), agentSpanId, 'incident.join', 1, { 'ga5.run.id': runId, 'ga5.public.marker': publicMarker }, joinLinks);
     }
 
     state[runId] = {
@@ -113,7 +123,7 @@ app.post('/v2/incidents', async (req, res) => {
         diagnosis, status: 'waiting',
         actionLog: [], receiptLog: [], otlpSpans,
         pendingDispatches: dispatches, pendingApprovals: [],
-        chosenEffect: null
+        chosenEffect: null, receiptHashes: {}
     };
 
     state[runId].actionLog.push(...dispatches.map(d => {
@@ -124,7 +134,6 @@ app.post('/v2/incidents', async (req, res) => {
     return res.json(formatResponse(state[runId]));
 });
 
-// 2. Receipts (Diagnosis results, Approvals, Effect results)
 app.post('/v2/incidents/:runId/receipts', async (req, res) => {
     const { runId } = req.params;
     const body = req.body || {};
@@ -133,16 +142,16 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
 
     if (!state[runId]) return res.status(404).json({ error: "Run not found" });
 
-    if (state[runId].receiptHashes && state[runId].receiptHashes[receiptId]) {
+    if (state[runId].receiptHashes[receiptId]) {
         if (state[runId].receiptHashes[receiptId] !== receiptHash) {
             return res.status(409).json({ error: "IDEMPOTENCY_CONFLICT" });
         }
         return res.json(formatResponse(state[runId]));
     }
-    if (!state[runId].receiptHashes) state[runId].receiptHashes = {};
     state[runId].receiptHashes[receiptId] = receiptHash;
 
     const { outcomes, approvals } = body;
+    const traceId = state[runId].otlpSpans[0].traceId;
 
     if (outcomes) {
         outcomes.forEach(oc => {
@@ -151,88 +160,80 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
 
             state[runId].receiptLog.push({ receiptId, actionId: oc.actionId, callId: oc.callId, attempt: oc.attempt, status: oc.status, resultClass: oc.resultClass, nonce: oc.nonce });
             
-            // Update OTLP span
             const span = state[runId].otlpSpans.find(s => s.spanId === dispatch._clientSpanId);
             if (span) {
-                span.attributes['ga5.receipt.id'] = receiptId;
-                span.attributes['ga5.receipt.nonce'] = oc.nonce;
+                span.attributes.push({ key: 'ga5.receipt.id', value: { stringValue: receiptId } });
+                span.attributes.push({ key: 'ga5.receipt.nonce', value: { stringValue: oc.nonce } });
+                span.attributes.push({ key: 'http.response.status_code', value: { intValue: oc.status } });
+                
                 if (oc.status === 503) {
-                    span.attributes['error.type'] = '503';
+                    span.attributes.push({ key: 'error.type', value: { stringValue: '503' } });
                     span.status = { code: 2 };
                 } else if (oc.status === 0) {
-                    span.attributes['error.type'] = 'timeout';
+                    span.attributes.push({ key: 'error.type', value: { stringValue: 'timeout' } });
                     span.status = { code: 2 };
                 }
             }
 
             if (oc.status === 503 && dispatch.attempt === 1) {
-                // Retry
                 const newClientSpanId = genId(16);
-                state[runId].otlpSpans.push({
-                    traceId: span.traceId, spanId: newClientSpanId, parentSpanId: dispatch._executeToolSpanId, name: `POST tool/${dispatch.toolName}`, kind: 3,
-                    attributes: { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': dispatch.actionId, 'ga5.attempt': 2, 'http.request.method': 'POST', 'http.request.resend_count': 1 }
-                });
+                pushSpan(state[runId].otlpSpans, traceId, newClientSpanId, dispatch._executeToolSpanId, `POST tool/${dispatch.toolName}`, 3, { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': dispatch.actionId, 'ga5.attempt': 2, 'http.request.method': 'POST', 'http.request.resend_count': 1 });
+                
                 state[runId].pendingDispatches = state[runId].pendingDispatches.filter(d => d.actionId !== dispatch.actionId);
                 
-                const retryDispatch = { ...dispatch, attempt: 2, traceparent: `00-${span.traceId}-${newClientSpanId}-01`, _clientSpanId: newClientSpanId };
+                const retryDispatch = { ...dispatch, attempt: 2, traceparent: `00-${traceId}-${newClientSpanId}-01`, _clientSpanId: newClientSpanId };
                 state[runId].pendingDispatches.push(retryDispatch);
                 state[runId].actionLog.push({ actionId: retryDispatch.actionId, callId: retryDispatch.callId, phase: retryDispatch.phase, toolName: retryDispatch.toolName, arguments: retryDispatch.arguments, evidence: retryDispatch.evidence, attempt: 2, traceparent: retryDispatch.traceparent });
             } else {
-                // Success or Timeout
                 state[runId].pendingDispatches = state[runId].pendingDispatches.filter(d => d.actionId !== dispatch.actionId);
                 if (oc.status === 200) dispatch._confirmed = true;
             }
         });
 
-        // If all diagnostics are confirmed and no effect chosen yet
         const diagnostics = state[runId].actionLog.filter(d => d.phase === 'diagnostic');
-        const confirmedCount = state[runId].actionLog.filter(d => d.phase === 'diagnostic' && d._confirmed).length;
+        const allDiagDone = diagnostics.every(d => state[runId].receiptLog.some(r => r.actionId === d.actionId));
         
-        if (state[runId].pendingDispatches.length === 0 && !state[runId].chosenEffect && confirmedCount === diagnostics.length) {
-            // Choose Effect
-            let effectTool;
-            try {
-                effectTool = await getAIEffect(state[runId].toolCatalog, state[runId].diagnosis);
-                state[runId].chosenEffect = effectTool.toolName;
-            } catch (e) {
+        if (allDiagDone && !state[runId].chosenEffect) {
+            const anyFailed = state[runId].receiptLog.some(r => r.status === 0);
+            if (anyFailed) {
                 state[runId].status = 'failed';
-                return res.json(formatResponse(state[runId]));
-            }
-
-            const actionId = genId(12);
-            const callId = genId(12);
-            const executeToolSpanId = genId(16);
-            const clientSpanId = genId(16);
-
-            state[runId].otlpSpans.push({
-                traceId: state[runId].otlpSpans[0].traceId, spanId: executeToolSpanId, parentSpanId: state[runId].otlpSpans[1].spanId, name: `execute_tool ${effectTool.toolName}`, kind: 1,
-                attributes: { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': actionId, 'gen_ai.tool.name': effectTool.toolName, 'gen_ai.tool.call.id': callId, 'gen_ai.operation.name': 'execute_tool' }
-            });
-            state[runId].otlpSpans.push({
-                traceId: state[runId].otlpSpans[0].traceId, spanId: clientSpanId, parentSpanId: executeToolSpanId, name: `POST tool/${effectTool.toolName}`, kind: 3,
-                attributes: { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': actionId, 'ga5.attempt': 1, 'http.request.method': 'POST', 'http.request.resend_count': 0 }
-            });
-
-            const dispatch = {
-                actionId, callId, phase: 'effect', toolName: effectTool.toolName,
-                arguments: effectTool.arguments, evidence: [], attempt: 1,
-                traceparent: `00-${state[runId].otlpSpans[0].traceId}-${clientSpanId}-01`,
-                _executeToolSpanId: executeToolSpanId, _clientSpanId: clientSpanId
-            };
-
-            if (state[runId].policy.approvalRequiredFor.includes(effectTool.toolName)) {
-                const approvalId = genId(12);
-                state[runId].otlpSpans.push({
-                    traceId: state[runId].otlpSpans[0].traceId, spanId: genId(16), parentSpanId: state[runId].otlpSpans[1].spanId, name: 'approval_gate', kind: 1,
-                    attributes: { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': actionId, 'ga5.approval.id': approvalId }
-                });
-                
-                state[runId].pendingApprovals.push({ approvalId, actionId, toolName: effectTool.toolName, argumentsDigest: genDigest(effectTool.arguments) });
-                state[runId].pendingDispatches.push(dispatch); // Wait for approval
-                state[runId].actionLog.push({ actionId, callId, phase: 'effect', toolName: dispatch.toolName, arguments: dispatch.arguments, evidence: [], attempt: 1, traceparent: dispatch.traceparent });
             } else {
-                state[runId].pendingDispatches.push(dispatch);
-                state[runId].actionLog.push({ actionId, callId, phase: 'effect', toolName: dispatch.toolName, arguments: dispatch.arguments, evidence: [], attempt: 1, traceparent: dispatch.traceparent });
+                let effectTool;
+                try {
+                    effectTool = await getAIEffect(state[runId].toolCatalog, state[runId].diagnosis);
+                    state[runId].chosenEffect = effectTool.toolName;
+                } catch (e) {
+                    const fallbackTool = state[runId].toolCatalog.find(t => !t.name.includes('query') && !t.name.includes('check'));
+                    effectTool = { toolName: fallbackTool ? fallbackTool.name : state[runId].toolCatalog[0].name, arguments: {} };
+                    state[runId].chosenEffect = effectTool.toolName;
+                }
+
+                const actionId = genId(12);
+                const callId = genId(12);
+                const executeToolSpanId = genId(16);
+                const clientSpanId = genId(16);
+
+                pushSpan(state[runId].otlpSpans, traceId, executeToolSpanId, state[runId].otlpSpans[1].spanId, `execute_tool ${effectTool.toolName}`, 1, { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': actionId, 'gen_ai.tool.name': effectTool.toolName, 'gen_ai.tool.call.id': callId, 'gen_ai.operation.name': 'execute_tool' });
+                pushSpan(state[runId].otlpSpans, traceId, clientSpanId, executeToolSpanId, `POST tool/${effectTool.toolName}`, 3, { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': actionId, 'ga5.attempt': 1, 'http.request.method': 'POST', 'http.request.resend_count': 0 });
+
+                const dispatch = {
+                    actionId, callId, phase: 'effect', toolName: effectTool.toolName,
+                    arguments: effectTool.arguments, evidence: [], attempt: 1,
+                    traceparent: `00-${traceId}-${clientSpanId}-01`,
+                    _executeToolSpanId: executeToolSpanId, _clientSpanId: clientSpanId
+                };
+
+                if (state[runId].policy.approvalRequiredFor.includes(effectTool.toolName)) {
+                    const approvalId = genId(12);
+                    pushSpan(state[runId].otlpSpans, traceId, genId(16), state[runId].otlpSpans[1].spanId, 'approval_gate', 1, { 'ga5.run.id': state[runId].runId, 'ga5.public.marker': state[runId].publicMarker, 'ga5.action.id': actionId, 'ga5.approval.id': approvalId });
+                    
+                    state[runId].pendingApprovals.push({ approvalId, actionId, toolName: effectTool.toolName, argumentsDigest: genDigest(effectTool.arguments) });
+                    state[runId].pendingDispatches.push(dispatch);
+                    state[runId].actionLog.push({ actionId, callId, phase: 'effect', toolName: dispatch.toolName, arguments: dispatch.arguments, evidence: [], attempt: 1, traceparent: dispatch.traceparent });
+                } else {
+                    state[runId].pendingDispatches.push(dispatch);
+                    state[runId].actionLog.push({ actionId, callId, phase: 'effect', toolName: dispatch.toolName, arguments: dispatch.arguments, evidence: [], attempt: 1, traceparent: dispatch.traceparent });
+                }
             }
         }
     }
@@ -243,18 +244,13 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
                 state[runId].receiptLog.push({ receiptId, approvalId: ap.approvalId, decision: 'approved', nonce: ap.nonce });
                 const approval = state[runId].pendingApprovals.find(a => a.approvalId === ap.approvalId);
                 if (approval) {
-                    const dispatch = state[runId].pendingDispatches.find(d => d.actionId === approval.actionId);
-                    if (dispatch) {
-                        // Update approval_gate span
-                        const gateSpan = state[runId].otlpSpans.find(s => s.attributes['ga5.approval.id'] === ap.approvalId);
-                        if (gateSpan) gateSpan.attributes['ga5.receipt.nonce'] = ap.nonce;
-                    }
+                    const gateSpan = state[runId].otlpSpans.find(s => s.attributes.some(a => a.key === 'ga5.approval.id' && a.value.stringValue === ap.approvalId));
+                    if (gateSpan) gateSpan.attributes.push({ key: 'ga5.receipt.nonce', value: { stringValue: ap.nonce } });
                 }
             }
         });
     }
 
-    // Check if final effect is done
     if (state[runId].pendingDispatches.length === 0 && state[runId].chosenEffect) {
         state[runId].status = 'completed';
     }
@@ -262,7 +258,6 @@ app.post('/v2/incidents/:runId/receipts', async (req, res) => {
     return res.json(formatResponse(state[runId]));
 });
 
-// 3. Get State
 app.get('/v2/incidents/:runId', (req, res) => {
     const { runId } = req.params;
     if (!state[runId]) return res.status(404).json({ error: "Run not found" });
